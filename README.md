@@ -37,7 +37,7 @@ A browser userscript enhancement for Slickdeals.net that provides advanced deal 
 
 **Recommended (auto-updating, v32.3.9+):**
 1. Install the [Tampermonkey](https://www.tampermonkey.net/) browser extension
-2. Open the [latest release asset](https://github.com/rehire-shriek/slickdeals-plus/releases/latest/download/slickdeals-plus.user.js) — Tampermonkey detects the `.user.js` and prompts to install
+2. Open the [latest release asset](https://github.com/jja-lab/slickdeals-plus/releases/latest/download/slickdeals-plus.user.js) — Tampermonkey detects the `.user.js` and prompts to install
 3. Click "Install" — future versions update automatically via `@updateURL`
 
 > Already running an older build installed from the repo file? It has no update source — reinstall once from the release asset above to get on the auto-update track.
