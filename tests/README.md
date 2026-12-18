@@ -1,8 +1,22 @@
-# Browser regression fixtures
+# Slickdeals+ tests
+
+## Headless (Node) suite
+
+Run `node tests/run.cjs` from the repository root. No installation is needed. The runner checks the syntax of the single root `slickdeals-plus-v*.js` file, then runs `tests/node/*.test.cjs` in sorted order, each in its own Node process group. Each file gets 90 seconds and the suite gets 420 seconds.
+
+Test output passes through. Each file ends with `PASS <relative path>` or `FAIL <relative path> (<reason>)`. The last line is `SUMMARY passed=<n> failed=<n> files=<n>`. Exit status 0 requires valid syntax, at least one test file and all files passing.
+
+To add coverage, create a `tests/node/<name>.test.cjs` file. Use `node:` built-ins and relative imports. Throw on a failed assertion or exit nonzero. Helpers can live alongside tests without the `.test.cjs` suffix. Write temporary files only under `process.env.SDP_TEST_TMP`. The runner shares this directory across files and removes it on exit, including after timeouts. Use unique subdirectories for fixtures.
+
+Use `require('../lib/load-modules.cjs')` from a test to access `loadModules({ source, store, globals })` and `readSource()`. The loader requires exactly one line matching `    (async function init() {` with four leading spaces. It evaluates only the definitions before that line. Pass a shared `Map` as `store` to simulate reloading with persistent GM storage, or supply browser stubs through `globals`. Use `readSource().fromInit` for static checks of initialization.
+
+The HTML fixtures below remain manual browser checks.
+
+## Browser regression fixtures
 
 Run these in Chrome. Fixtures extract actual modules from the userscript and use isolated DOM/storage stubs; they do not modify live Slickdeals settings. They are not substitutes for native Tampermonkey install/export and editing checks. Results appear as JSON in `#results`; `failed: 0` is required for the fixed source. A top-level `error` is a failed run, not a count.
 
-## Serve and run
+### Serve and run
 
 From anywhere inside your repository checkout:
 
@@ -26,7 +40,7 @@ Historical serving directories:
 
 All use the same server command above, with the listed directory as cwd. Temporary files are not committed or guaranteed to survive cleanup. Existing temporary fixed-source snapshots are historical; refresh copies before testing new code.
 
-## Recreate isolated directories and baselines
+### Recreate isolated directories and baselines
 
 Run from a shell with WT set as above. These commands create disposable test copies only:
 
@@ -55,7 +69,7 @@ Use `?baseline` on each suite URL for its original negative control. The menu su
 
 For the unchanged menu/filter/link suites against exact e244c5f, copy `repair-baseline.js` over the **temporary** `slickdeals-plus-v33.0.0.js` and use normal URLs. Restore that temporary file from WT before testing the repair. Expected before/after counts: menu36/0→36/0; filters31/0→31/0; links19/0→19/0; expanded settings42/11→53/0.
 
-## Retained evidence
+### Retained evidence
 
 The original evidence is an external, machine-local record, not a repository dependency or a required location for running these fixtures. Save new result JSON in a location of your choosing.
 
