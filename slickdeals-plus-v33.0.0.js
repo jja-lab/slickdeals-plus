@@ -10,8 +10,8 @@
 // @noframes
 // @grant        GM_setValue
 // @grant        GM_getValue
-// @downloadURL  https://github.com/rehire-shriek/slickdeals-plus/releases/latest/download/slickdeals-plus.user.js
-// @updateURL    https://github.com/rehire-shriek/slickdeals-plus/releases/latest/download/slickdeals-plus.user.js
+// @downloadURL  https://github.com/jja-lab/slickdeals-plus/releases/latest/download/slickdeals-plus.user.js
+// @updateURL    https://github.com/jja-lab/slickdeals-plus/releases/latest/download/slickdeals-plus.user.js
 // ==/UserScript==
 
 /*

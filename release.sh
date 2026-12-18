@@ -33,7 +33,7 @@
 
 set -euo pipefail
 
-REPO_SLUG="rehire-shriek/slickdeals-plus"
+REPO_SLUG="jja-lab/slickdeals-plus"
 ASSET_NAME="slickdeals-plus.user.js"
 LATEST_URL="https://github.com/${REPO_SLUG}/releases/latest/download/${ASSET_NAME}"
 ARCHIVE_DIR="archived files"
