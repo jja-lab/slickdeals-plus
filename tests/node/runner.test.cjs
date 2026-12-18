@@ -95,6 +95,22 @@ async function main() {
     ]);
     assert.deepEqual(run(fixture('empty', {}), 1), ['SUMMARY passed=0 failed=0 files=0']);
 
+    // A file that passes but leaves a background child: the child must not outlive it.
+    const leftover = fixture('leftover', {
+        'leave.test.cjs': record + `
+            const child = require('node:child_process').spawn(process.execPath,
+                ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+            child.unref();
+            record(child.pid);
+        `,
+    });
+    const [leftoverRecord, ...leftoverOutput] = run(leftover, 0);
+    assert.deepEqual(leftoverOutput, [
+        `PASS ${relative(leftover, 'leave.test.cjs')}`,
+        'SUMMARY passed=1 failed=0 files=1',
+    ]);
+    await assertGone(readRecord(leftoverRecord, tmp).pid);
+
     const hanging = fixture('grandchild', {
         'hang.test.cjs': record + `
             const child = require('node:child_process').spawn(process.execPath,

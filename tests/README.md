@@ -2,7 +2,7 @@
 
 ## Headless (Node) suite
 
-Run `node tests/run.cjs` from the repository root. No installation is needed. The runner checks the syntax of the single root `slickdeals-plus-v*.js` file, then runs `tests/node/*.test.cjs` in sorted order, each in its own Node process group. Each file gets 90 seconds and the suite gets 420 seconds.
+Run `node tests/run.cjs` from the repository root. No installation is needed. The runner checks the syntax of the single root `slickdeals-plus-v*.js` file, then runs `tests/node/*.test.cjs` in sorted order, each in its own Node process group. Each file gets 90 seconds and the suite gets 420 seconds. When a file ends, whether it passed, failed or timed out, the runner kills whatever is left in its process group, so a test cannot leave background processes behind.
 
 Test output passes through. Each file ends with `PASS <relative path>` or `FAIL <relative path> (<reason>)`. The last line is `SUMMARY passed=<n> failed=<n> files=<n>`. Exit status 0 requires valid syntax, at least one test file and all files passing.
 
