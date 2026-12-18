@@ -8,11 +8,12 @@
 #
 #   ./release.sh prep <X.Y.Z>     Create the new versioned file from the current
 #                                 one, bump @name/@version/VERSION, archive the
-#                                 old file, update README/CLAUDE refs, and stub
-#                                 the CHANGELOG entries.
+#                                 old file, update README/CLAUDE refs, and
+#                                 promote [Unreleased] notes or insert a stub.
 #
-#   --- then: make your code changes, fill in the CHANGELOG notes,
-#       `git add -A && git commit`, and `git push origin main` ---
+#   Review the notes and fill in the in-file CHANGELOG. Commit the prepared
+#   release on a branch, open and merge a PR, then fast-forward local main
+#   before running ./release.sh publish.
 #
 #   ./release.sh publish [X.Y.Z]  Validate everything is consistent, tag, push
 #                                 the tag, upload the release asset (correctly
@@ -23,7 +24,7 @@
 #                                 and report which @version it serves.
 #
 # Add --dry-run to prep/publish to see what would happen without changing
-# anything (no files written, no tags, no release).
+# tracked files, tags or releases.
 #
 # Background on the asset-naming gotcha this encodes: the
 # /releases/latest/download/<NAME> URL keys off the asset's *actual filename*,
@@ -61,6 +62,59 @@ header_version() { grep -m1 '^// @version' "$1" | awk '{print $NF}'; }
 
 # ---- prep ------------------------------------------------------------------
 
+# Keep line endings on the source lines so promotion preserves the notes exactly.
+# Only the dry-run description goes to stdout.
+prepare_changelog() {
+  node - "$@" <<'NODE'
+const fs = require('fs');
+const [version, date, temp] = process.argv.slice(2);
+const file = 'docs/CHANGELOG.md';
+const source = fs.readFileSync(file, 'utf8');
+const lines = source.match(/[^\n]*\n|[^\n]+$/g) || [];
+const heading = `## [${version}]`;
+if (lines.some(line => line.startsWith(heading))) {
+    console.error(`CHANGELOG already has [${version}]`);
+    process.exit(1);
+}
+
+const title = `${heading} - ${date}\n\n`;
+const stub = '<one-line summary>\n\n### Added\n- TODO\n\n';
+const separator = '---\n\n';
+const start = lines.findIndex(line => /^## \[Unreleased\]\s*$/.test(line));
+let count = 0;
+let result;
+if (start === -1) {
+    // Legacy awk inserted the stub before the first version and printed every line.
+    result = source.replace(/^## \[/m, title + stub + separator + '## [');
+    if (result && !result.endsWith('\n')) result += '\n';
+} else {
+    let end = start + 1;
+    while (end < lines.length) {
+        if (/^---\r?\n?$/.test(lines[end]) || lines[end].startsWith('## [')) break;
+        end++;
+    }
+    let first = start + 1;
+    while (first < end && !lines[first].startsWith('### ')) first++;
+    count = end - first;
+
+    const preamble = lines.slice(0, first).join('');
+    const body = count ? lines.slice(first, end).join('') : stub;
+    const missingSeparator = end < lines.length && lines[end].startsWith('## [');
+    result = preamble + (preamble.endsWith('\n') ? '' : '\n') + separator + title + body
+        + (missingSeparator ? separator : '') + lines.slice(end).join('');
+}
+fs.writeFileSync(temp, result);
+fs.chmodSync(temp, fs.statSync(file).mode & 0o777);
+console.log(count ? `promote ${count} lines from [Unreleased] into [${version}]` : `stub [${version}]`);
+NODE
+}
+
+prep_failed() {
+  printf '\nTo undo this partial prep, run from the repo root:\n' >&2
+  printf 'git reset --hard HEAD\nrm -f %s %s\n' "$1" "$2" >&2
+  rm -f "$2"
+}
+
 cmd_prep() {
   local NEW="${1:-}" DRY="${2:-}"
   [ -n "$NEW" ] || fail "usage: release.sh prep <X.Y.Z> [--dry-run]"
@@ -72,11 +126,24 @@ cmd_prep() {
   local CUR; CUR="$(detect_current)"
   local OLD; OLD="$(header_version "$CUR")"
   local NEWFILE="slickdeals-plus-v${NEW}.js"
-  local TODAY; TODAY="$(date +%F)"
+  local TODAY
+  TODAY="${RELEASE_DATE-$(date +%Y-%m-%d)}"
+  if ! [[ "$TODAY" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+    echo "RELEASE_DATE must look like YYYY-MM-DD" >&2
+    exit 2
+  fi
 
   [ "$OLD" != "$NEW" ] || fail "new version equals current ($OLD)"
-  [ ! -e "$NEWFILE" ] || fail "$NEWFILE already exists"
-  grep -q "^## \[${NEW}\]" docs/CHANGELOG.md 2>/dev/null && fail "CHANGELOG already has [${NEW}]"
+  [ ! -e "$NEWFILE" ] && [ ! -L "$NEWFILE" ] || fail "$NEWFILE already exists"
+  [ -d "$ARCHIVE_DIR" ] || fail "missing $ARCHIVE_DIR directory"
+  [ ! -e "$ARCHIVE_DIR/$CUR" ] && [ ! -L "$ARCHIVE_DIR/$CUR" ] || fail "$ARCHIVE_DIR/$CUR already exists"
+
+  # Use the destination directory for an atomic final rename. Expand these
+  # safe paths now because function locals may be gone when EXIT runs.
+  local LOG_TMP PLAN
+  LOG_TMP="$(mktemp 'docs/.sdp-prep.XXXXXX')"
+  trap "rm -f '$LOG_TMP'" EXIT
+  PLAN="$(prepare_changelog "$NEW" "$TODAY" "$LOG_TMP")"
 
   printf 'prep: %s (v%s) → %s (v%s), date %s\n\n' "$CUR" "$OLD" "$NEWFILE" "$NEW" "$TODAY"
 
@@ -85,11 +152,13 @@ cmd_prep() {
     c_info "would: bump @name/@version/const VERSION → $NEW in $NEWFILE"
     c_info "would: git mv '$CUR' '$ARCHIVE_DIR/'"
     c_info "would: update version+filename refs in README.md and CLAUDE.md"
-    c_info "would: insert [${NEW}] skeleton into docs/CHANGELOG.md and the in-file changelog"
+    c_info "would: $PLAN"
+    c_info "would: insert [${NEW}] skeleton into the in-file changelog"
     c_ok "dry-run only — nothing changed"
     return 0
   fi
 
+  trap "prep_failed '$NEWFILE' '$LOG_TMP'" EXIT
   cp "$CUR" "$NEWFILE"
 
   # Bump the three in-file version sites (header @name + @version are literals).
@@ -112,26 +181,18 @@ cmd_prep() {
     edit "s/~[0-9,]+ lines/~$PRETTY lines/g" "$doc"
   done
 
-  # CHANGELOG.md skeleton, inserted before the first existing entry.
-  awk -v ver="$NEW" -v day="$TODAY" '
-    !done && /^## \[/ {
-      print "## [" ver "] - " day "\n"
-      print "<one-line summary>\n"
-      print "### Added\n- TODO\n\n---\n"
-      done=1
-    }
-    { print }
-  ' docs/CHANGELOG.md > docs/CHANGELOG.md.tmp && mv docs/CHANGELOG.md.tmp docs/CHANGELOG.md
-
   node --check "$NEWFILE" || fail "syntax check failed on $NEWFILE — investigate before continuing"
+  mv "$LOG_TMP" docs/CHANGELOG.md
 
   echo
   c_ok "prep complete"
   c_info "1. make your code changes in $NEWFILE"
-  c_info "2. fill in the [${NEW}] notes in docs/CHANGELOG.md and the in-file 'CHANGELOG v$NEW' block"
+  c_info "2. review [${NEW}] in docs/CHANGELOG.md and fill in the in-file 'CHANGELOG v$NEW' block"
   c_info "3. adjust the '~$PRETTY lines' count in README/CLAUDE if it drifted"
-  c_info "4. git add -A && git commit && git push origin main"
-  c_info "5. ./release.sh publish"
+  c_info "4. run git switch -c release/v$NEW and commit the prepared release on that branch"
+  c_info "5. push the branch, open and merge a PR, then fast-forward local main (git switch main && git pull --ff-only)"
+  c_info "6. ./release.sh publish"
+  trap - EXIT
 }
 
 # ---- publish ---------------------------------------------------------------
@@ -240,8 +301,10 @@ Usage:
 
 Typical flow:
   ./release.sh prep 32.3.10
-  # edit the code + CHANGELOG, then:
-  git add -A && git commit -m "feat: v32.3.10 ..." && git push origin main
+  git switch -c release/v32.3.10
+  # Review the notes, fill in the in-file CHANGELOG, stage and commit the release.
+  # Open and merge a PR, then fast-forward local main:
+  git switch main && git pull --ff-only
   ./release.sh publish
 EOF
     exit 1 ;;

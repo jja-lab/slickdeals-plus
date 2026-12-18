@@ -19,9 +19,16 @@ Single-file userscript (`slickdeals-plus-v33.0.0.js`). No build system, no depen
 
 Each version lives in a `slickdeals-plus-vX.Y.Z.js` file at repo root; the prior one is moved to `archived files/`. Auto-update (v32.3.9+) is served from a tagged GitHub Release asset named `slickdeals-plus.user.js` via the `/releases/latest/download/` redirect that `@updateURL` points at.
 
-Use `./release.sh` (don't do these by hand):
-1. `./release.sh prep <X.Y.Z>` — copies the current file to the new version, bumps `@name`/`@version`/`const VERSION`, archives the old file, updates README/CLAUDE refs, and stubs the CHANGELOG entries.
-2. Make your code changes in the new file; fill in the `[X.Y.Z]` CHANGELOG notes (both `docs/CHANGELOG.md` and the in-file block). Then `git add -A && git commit && git push origin main`.
-3. `./release.sh publish` — validates version consistency + CHANGELOG, tags, uploads the asset (literally named `slickdeals-plus.user.js` — the `/latest/download/` URL keys off the filename, not a `gh` display label), and verifies the live URL serves the new version.
+1. Start on clean `main`. Run `./release.sh prep X.Y.Z --dry-run` to preview, then `./release.sh prep X.Y.Z`. Set `RELEASE_DATE=YYYY-MM-DD` to override the local date. Prep copies the current file, bumps `@name`, `@version` and `const VERSION`, archives the old file and updates the README and CLAUDE references.
+2. Review `docs/CHANGELOG.md`. Prep keeps the `[Unreleased]` heading and preamble, moving everything from the first `### ` subsection through the end of that block into the dated `[X.Y.Z]` section below it. If there are no subsections, fill in the TODO stub. If there is no `[Unreleased]` heading, the stub goes above the first version. Always fill in the new script's `CHANGELOG vX.Y.Z` block by hand.
+3. Create a branch with `git switch -c release/vX.Y.Z`, stage and commit the prepared release, push the branch, then open and merge a PR into protected `main`.
+4. Fast-forward local `main` with `git switch main && git pull --ff-only`. Run `./release.sh publish` to validate the version and notes, tag, upload `slickdeals-plus.user.js` and verify the live URL.
+
+If prep fails after starting edits, review the changes before discarding them. Run the two commands printed by prep from the repo root. Use the exact new version and temporary filename it prints in place of the placeholders below. The reset discards all staged and unstaged tracked changes.
+
+```sh
+git reset --hard HEAD
+rm -f slickdeals-plus-vX.Y.Z.js docs/.sdp-prep.XXXXXX
+```
 
 `@version` and `@name` in the `==UserScript==` header are literals (Tampermonkey parses them statically) — `release.sh` bumps them; never rely on `const VERSION` for the header.
