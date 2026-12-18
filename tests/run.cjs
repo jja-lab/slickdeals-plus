@@ -23,7 +23,9 @@ function killGroup(pid) {
     try {
         process.kill(-pid, 'SIGKILL');
     } catch (error) {
-        if (error.code !== 'ESRCH') throw error;
+        // ESRCH: the group is gone. EPERM: macOS reports this for a group whose
+        // only remaining members are zombies, so nothing is left to signal.
+        if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error;
     }
 }
 
@@ -73,7 +75,12 @@ async function runNode(args, tmp) {
         });
     });
     clearTimeout(timer);
-    if (child.pid) fs.rmSync(record, { force: true });
+    if (child.pid) {
+        // A file that exits on its own can leave git, bash or node descendants
+        // in its group. One that still holds stdout would stall whoever reads it.
+        killGroup(child.pid);
+        fs.rmSync(record, { force: true });
+    }
     if (!timedOut) return reason;
     killRecordedGroups(tmp);
     return timeout === remaining ? 'suite timeout' : 'file timeout';
