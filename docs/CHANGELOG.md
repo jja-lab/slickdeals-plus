@@ -15,6 +15,9 @@ Format: `[Version] - Date`
 
 Development builds retain the 33.0.0 version label until release preparation; these changes are not yet published through automatic updates.
 
+### Added
+- `window.sdPlus.glitch.status()` reports per-page Glitch Alert counts, the latest alert and the latest error. `lastEvaluated` shows which settings were in effect at the last evaluation and stays unchanged while alerts are off. Errors now appear as console warnings even with debug mode off.
+
 ### Fixed
 - `@downloadURL`/`@updateURL`, `release.sh` `REPO_SLUG` and the README install link now point at `jja-lab/slickdeals-plus`; the `rehire-shriek` account was renamed on 2026-10-20 and those URLs were stale. Installed copies adopt the new update URL on their next update.
 - Preserve focused number-field editing state and caret during settings saves/refresh; avoid unnecessary text-save repopulation. Unreadable saved settings now point to Reset All or Import.

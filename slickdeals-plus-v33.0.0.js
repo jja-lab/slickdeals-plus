@@ -1492,39 +1492,13 @@
                 // behavioral change to v33 with the feature disabled.
                 if (s.glitchAlerts) {
                     try {
-                        // threadId is NOT on the el object — resolve it here at the call site
-                        // (same three-way lookup getDealData uses internally).
-                        const threadId = card.dataset?.threadid
-                            || card.querySelector?.('[data-threadid]')?.dataset.threadid
-                            || card.closest?.('[data-threadid]')?.dataset.threadid;
-                        const apiDeal = threadId ? context.data?.lookup(threadId) : undefined;
-                        const verdict = GlitchAlertModule.evaluateDealAnomaly(el, apiDeal, s);
-
-                        // Card highlight: applied on every pass when alert — no dedup here;
-                        // only the intrusive toast is deduped (re-highlighting is harmless).
-                        wrapper.classList.toggle('sdp-glitch-alert', verdict.alert);
-
-                        // Toast: fire only once per threadId across reloads (dedup via GM store).
-                        if (verdict.alert && threadId && !GlitchAlertModule.hasAlerted(threadId)) {
-                            GlitchAlertModule.markAlerted(threadId);
-                            // Build the message: keep raw title from el.titleEl text
-                            // (el.titleText is already .toLowerCase() — use the DOM node for display).
-                            const displayTitle = el.titleEl
-                                ? (el.titleEl.innerText || el.titleEl.textContent || '').trim().slice(0, 60)
-                                : '(unknown deal)';
-                            // Top reason(s): first two from verdict.reasons that don't start with
-                            // "Tier-" unpaired/suppressed — keep the useful ones.
-                            const topReasons = verdict.reasons
-                                .filter(r => !r.includes('unpaired') && !r.includes('suppressed'))
-                                .slice(0, 2)
-                                .join('; ');
-                            const msg = verdict.manualReview
-                                ? `Possible glitch — review: ${displayTitle}${topReasons ? ' (' + topReasons + ')' : ''}`
-                                : `Glitch/home-run deal: ${displayTitle}${topReasons ? ' (' + topReasons + ')' : ''}`;
-                            ToastModule.show(msg, verdict.manualReview ? 'warning' : 'success', 6000);
-                        }
+                        GlitchAlertModule.processCard({
+                            card, el, settings: s, wrapper,
+                            lookup: (id) => context.data?.lookup(id),
+                            toast: ToastModule.show
+                        });
                     } catch (e) {
-                        log.debug('glitch alert eval error:', e);
+                        log.warn('glitch alert error', e);
                     }
                 }
 
@@ -1574,8 +1548,7 @@
     // ============================================
     // MODULE: Glitch Alert Detection (v33.1.0 — T1)
     // ============================================
-    // Pure detection + persistence. No DOM writes, no toasts, no menu wiring.
-    // T2 will call evaluateDealAnomaly() + hasAlerted()/markAlerted() from processDealCard.
+    // evaluateDealAnomaly stays pure. processCard handles highlights, toasts and diagnostics.
     //
     // Score/sensitivity cutoffs (tunable at T3 via DEFAULTS.glitchSensitivity):
     //   'high'   → threshold  2  (catches near-misses; more alerts)
@@ -1608,6 +1581,25 @@
         const DEDUP_KEY = 'sdPlus_seen_alerts';
         const DEDUP_CAP = 500; // FIFO eviction when store exceeds this size
 
+        // Page lifetime only, including across changes to the master toggle.
+        const toastedIds = new Set();
+        const counters = {
+            evaluated: 0, alerted: 0, manualReview: 0, highlighted: 0,
+            toasted: 0, suppressedByDedup: 0, missingThreadId: 0, errors: 0
+        };
+        let lastError = null;
+        let lastAlert = null;
+        let lastEvaluated = null;
+
+        function status() {
+            return {
+                ...counters,
+                lastError: lastError && { ...lastError },
+                lastAlert: lastAlert && { ...lastAlert },
+                lastEvaluated: lastEvaluated && { ...lastEvaluated }
+            };
+        }
+
         // ── Dedup store helpers ───────────────────────────────────────────────
         // Storage idiom mirrors SettingsModule: GM_getValue/GM_setValue with manual JSON.
         // Falls back to localStorage if GM storage is unavailable (should be rare under TM).
@@ -1637,13 +1629,13 @@
         }
 
         /**
-         * Returns true if threadId has already triggered an alert (persisted across reloads).
+         * Checks the full page history and the bounded history shared across reloads.
          * @param {string|number} threadId
          */
         function hasAlerted(threadId) {
             if (threadId == null) return false;
-            const store = _loadStore();
-            return store.ids.includes(String(threadId));
+            const id = String(threadId);
+            return toastedIds.has(id) || _loadStore().ids.includes(id);
         }
 
         /**
@@ -1653,6 +1645,7 @@
         function markAlerted(threadId) {
             if (threadId == null) return;
             const id = String(threadId);
+            toastedIds.add(id);
             const store = _loadStore();
             if (store.ids.includes(id)) return; // already present — idempotent
             store.ids.push(id);
@@ -1850,6 +1843,69 @@
             };
         }
 
+        function processCard(input) {
+            let threadId;
+            try {
+                const { card, el, settings, wrapper, lookup, toast } = input;
+                // Snapshot the last evaluation's settings, independent of live menu changes.
+                lastEvaluated = {
+                    enabled: settings.glitchAlerts,
+                    sensitivity: settings.glitchSensitivity,
+                    at: Date.now()
+                };
+
+                // getDealData doesn't return the id. Use the same three-way resolution here.
+                threadId = card.dataset?.threadid
+                    || card.querySelector?.('[data-threadid]')?.dataset.threadid
+                    || card.closest?.('[data-threadid]')?.dataset.threadid;
+                if (!threadId) counters.missingThreadId++;
+                const apiDeal = threadId ? lookup(threadId) : undefined;
+                const verdict = evaluateDealAnomaly(el, apiDeal, settings);
+                counters.evaluated++;
+                if (verdict.alert) {
+                    counters.alerted++;
+                    if (verdict.manualReview) counters.manualReview++;
+                    lastAlert = {
+                        threadId, score: verdict.score, tier: verdict.tier,
+                        manualReview: verdict.manualReview, at: Date.now()
+                    };
+                }
+
+                // Refresh the highlight on every pass. Only the toast is deduplicated.
+                wrapper.classList.toggle('sdp-glitch-alert', verdict.alert);
+                if (!verdict.alert) return;
+                counters.highlighted++;
+                if (!threadId) return;
+                if (hasAlerted(threadId)) {
+                    counters.suppressedByDedup++;
+                    return;
+                }
+                markAlerted(threadId);
+                // Build the message: keep raw title from el.titleEl text
+                // (el.titleText is already .toLowerCase() — use the DOM node for display).
+                const displayTitle = el.titleEl
+                    ? (el.titleEl.innerText || el.titleEl.textContent || '').trim().slice(0, 60)
+                    : '(unknown deal)';
+                // Top reason(s): first two from verdict.reasons that don't start with
+                // "Tier-" unpaired/suppressed — keep the useful ones.
+                const topReasons = verdict.reasons
+                    .filter(r => !r.includes('unpaired') && !r.includes('suppressed'))
+                    .slice(0, 2)
+                    .join('; ');
+                const msg = verdict.manualReview
+                    ? `Possible glitch — review: ${displayTitle}${topReasons ? ' (' + topReasons + ')' : ''}`
+                    : `Glitch/home-run deal: ${displayTitle}${topReasons ? ' (' + topReasons + ')' : ''}`;
+                toast(msg, verdict.manualReview ? 'warning' : 'success', 6000);
+                counters.toasted++;
+            } catch (e) {
+                counters.errors++;
+                let message = 'Unknown glitch alert error';
+                try { message = String(e?.message ?? e); } catch { /* unprintable thrown value */ }
+                lastError = { message, at: Date.now() };
+                log.warn('glitch alert error', threadId, message);
+            }
+        }
+
         // ── Built-in self-test fixture runner ─────────────────────────────────
         /**
          * Run all built-in fixtures and log results to console.
@@ -1926,6 +1982,7 @@
             const pre = hasAlerted(testThreadId);
             markAlerted(testThreadId);
             const post = hasAlerted(testThreadId);
+            toastedIds.delete(testThreadId);
             _saveStore(_storeSnap); // restore store byte-for-byte before asserting
             const dedupPass = pre === false && post === true;
             results.push({ label: 'dedup round-trip', pass: dedupPass, verdict: { pre, post } });
@@ -1938,6 +1995,8 @@
         }
 
         return {
+            processCard,
+            status,
             evaluateDealAnomaly,
             hasAlerted,
             markAlerted,
