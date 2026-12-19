@@ -189,6 +189,9 @@
         }
     };
 
+    // A missing document or visibilityState counts as visible.
+    const isTabVisible = () => typeof document === 'undefined' || document.visibilityState !== 'hidden';
+
     // ============================================
     // MODULE: Toast Notifications (SAFE)
     // ============================================
@@ -196,6 +199,7 @@
         let toastContainer = null;
         let toastQueue = [];
         let isProcessing = false;
+        let resumesWhenVisible = false;
 
         function ensureContainer() {
             try {
@@ -224,6 +228,14 @@
 
         function processQueue() {
             if (isProcessing || toastQueue.length === 0) return;
+            if (!isTabVisible()) {
+                // Nobody would see it. One page-lifetime listener resumes the queue.
+                if (!resumesWhenVisible) {
+                    resumesWhenVisible = true;
+                    document.addEventListener('visibilitychange', () => processQueue());
+                }
+                return;
+            }
             isProcessing = true;
 
             const container = ensureContainer();
@@ -268,12 +280,15 @@
             }
         }
 
+        // Returns false when the queue is full and the toast was dropped.
         function show(message, type = 'info', duration = 3000) {
             // Limit queue size to prevent memory issues
-            if (toastQueue.length < 5) {
+            const queued = toastQueue.length < 5;
+            if (queued) {
                 toastQueue.push({ message, type, duration });
             }
             processQueue();
+            return queued;
         }
 
         return { show };
@@ -717,6 +732,19 @@
             }
         }
 
+        // Read-only view of what any tab last saved. Null if storage is empty or unreadable.
+        function readStored(keys) {
+            try {
+                const rawGM = typeof GM_getValue === 'function' ? GM_getValue(STORAGE_KEY) : null;
+                const parsed = JSON.parse(rawGM || localStorage.getItem(STORAGE_KEY));
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+                const stored = ValidationModule.validateSettings(parsed, ConstantsModule.DEFAULTS).settings;
+                return Object.fromEntries(keys.map(key => [key, stored[key]]));
+            } catch {
+                return null;
+            }
+        }
+
         function saveSettings({ keys = [], replace = false } = {}) {
             keys.forEach(key => pendingSaveKeys.add(key));
             if (!settings) {
@@ -773,6 +801,7 @@
             loadSettings,
             saveSettings,
             refreshSettings,
+            readStored,
             getSettings,
             getOriginalPosCounter: () => originalPosCounter++,
             debugDump: () => {
@@ -2027,7 +2056,9 @@
             fetchText = readFeed, now = Date.now, random = Math.random,
             setTimer = setTimeout, clearTimer = clearTimeout,
             parseXml = text => new DOMParser().parseFromString(text, 'application/xml'),
-            locks = globalThis.navigator?.locks, notify = showHit,
+            // Returning exactly false, or throwing, means the hit was not accepted.
+            notify = showHit,
+            locks = globalThis.navigator?.locks, isVisible = isTabVisible,
             tabId = Math.random().toString(36).slice(2),
             store = {
                 get(key) {
@@ -2054,13 +2085,13 @@
 
         function showHit({ title, price, verdict }) {
             const amount = Number.isNaN(price) ? 'price?' : '$' + price.toFixed(2);
-            ToastModule.show('Radar: ' + title.slice(0, 60) + ' — ' + amount,
+            return ToastModule.show('Radar: ' + title.slice(0, 60) + ' — ' + amount,
                 verdict.manualReview ? 'warning' : 'success', 10_000);
         }
 
         // Both offers and references must consume a whole, well-formed amount.
         const amount = /\$(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{2})?(?!\d|[.,]\d)/;
-        const reference = new RegExp('\\b(?:reg\\.?|was|list|msrp)\\s*(' + amount.source + ')', 'i');
+        const reference = new RegExp('\\b(?:reg\\.?|was|list|msrp)(?:\\s*price)?\\s*:?\\s*(' + amount.source + ')', 'i');
         const priceOf = token => token ? Number(token.slice(1).replace(/,/g, '')) : NaN;
 
         function prices(title, description) {
@@ -2070,12 +2101,14 @@
                 return ' ';
             });
             if (Number.isNaN(originalPrice)) originalPrice = priceOf(reference.exec(description)?.[1]);
+            const currentPrice = priceOf(offers.match(amount)?.[0]);
             const discount = /(\d+(?:\.\d+)?)%\s+off\b/i;
-            return {
-                currentPrice: priceOf(offers.match(amount)?.[0]),
-                originalPrice,
-                percent: Number((title.match(discount) || description.match(discount))?.[1])
-            };
+            let percent = Number((title.match(discount) || description.match(discount))?.[1]);
+            // No stated discount: derive it as getDealData does for cards. False if either is NaN.
+            if (Number.isNaN(percent) && originalPrice > currentPrice) {
+                percent = Math.round((1 - currentPrice / originalPrice) * 100);
+            }
+            return { currentPrice, originalPrice, percent };
         }
 
         function evaluateFeed({ contentType, text }, at, id) {
@@ -2086,8 +2119,8 @@
             const channel = doc.querySelector(ConstantsModule.SELECTORS.radarChannel);
             if (!channel || doc.getElementsByTagName('parsererror').length) throw new Error('Invalid RSS');
 
+            if (!shouldStart(switches())) return stop();
             const settings = context.settings.getSettings();
-            if (!shouldStart(settings)) return stop();
             const watchlist = 'glitchKeywords' in settings
                 ? settings.glitchKeywords : ConstantsModule.DEFAULTS.glitchKeywords;
             for (const item of channel.getElementsByTagName('item')) {
@@ -2095,38 +2128,46 @@
                 const field = name => item.getElementsByTagName(name)[0]?.textContent.trim() || '';
                 const threadId = /^thread-(\d+)$/.exec(field('guid'))?.[1];
                 const link = field('link');
-                const published = Date.parse(field('pubDate'));
-                if (!threadId || threadId !== /^https:\/\/slickdeals\.net\/f\/(\d+)-/.exec(link)?.[1]
-                    || !Number.isFinite(published) || published < at - 1_800_000 || published > at + 300_000) {
-                    radarStats.radarSkipped++;
+                if (!threadId || threadId !== /^https:\/\/slickdeals\.net\/f\/(\d+)-/.exec(link)?.[1]) {
+                    radarStats.radarSkipped++; // identity problems only
                     continue;
                 }
+                const published = Date.parse(field('pubDate'));
+                if (!Number.isFinite(published) || published < at - 1_800_000 || published > at + 300_000) continue;
 
                 const title = field('title');
                 const titleText = title.toLowerCase();
                 const hits = GlitchAlertModule._matchKeywords(titleText, watchlist);
                 const quote = prices(title, field('description'));
                 // Only Tier A should reach the detector's missing-price manual review.
-                if (!hits?.A.length && !(hits?.B.length && Number.isFinite(quote.currentPrice))) {
-                    radarStats.radarSkipped++;
-                    continue;
-                }
+                if (!hits?.A.length && !(hits?.B.length && Number.isFinite(quote.currentPrice))) continue;
                 const el = { titleText, ...quote, votes: 0, isPromoted: false, hasData: true };
                 const verdict = GlitchAlertModule.evaluateDealAnomaly(el, undefined, settings);
                 // Shared with cards. Separate check/write means occasional cross-tab duplicates
                 // are possible even under Web Locks. The page's toastedIds survives FIFO eviction.
                 if (!verdict.alert || GlitchAlertModule.hasAlerted(threadId)) continue;
+                // An unaccepted hit stays unmarked, so a later poll retries it while it is recent.
+                try {
+                    if (notify({ threadId, title, link, price: quote.currentPrice, verdict }) === false) continue;
+                } catch (error) {
+                    log.warn('Radar alert failed', threadId, error);
+                    continue;
+                }
                 GlitchAlertModule.markAlerted(threadId);
                 radarStats.radarHits++;
-                notify({ threadId, title, link, price: quote.currentPrice, verdict });
             }
         }
 
         let generation = 0;
         let run = null;
+        let interval = BASE; // outlives stop(), since every tab switch restarts the radar
+        let lockManager = locks; // cleared for the rest of the page load if a request fails
         const current = id => run?.id === id;
         const jitter = () => Math.round(BASE + (random() - 0.5) * 30_000);
         const shouldStart = settings => settings?.glitchAlerts === true && settings.radarEnabled === true;
+        // This tab's copy may be stale, so what any tab last saved wins when it is readable.
+        const switches = () => context.settings.readStored?.(['glitchAlerts', 'radarEnabled'])
+            ?? context.settings.getSettings();
 
         function allowedAt(at) {
             const value = store.get(NEXT);
@@ -2145,11 +2186,11 @@
         function waitUntil(id, until) {
             const delay = Math.max(0, until - now());
             // Renew the lease even when the shared back-off outlasts its TTL.
-            schedule(id, locks ? delay : Math.min(delay, 2 * BASE), cycle);
+            schedule(id, lockManager ? delay : Math.min(delay, 2 * BASE), cycle);
         }
 
         async function poll(id) {
-            if (!shouldStart(context.settings.getSettings())) return stop();
+            if (!shouldStart(switches()) || !isVisible()) return stop();
             const startedAt = now();
             const until = allowedAt(startedAt);
             if (until > startedAt) return waitUntil(id, until);
@@ -2186,25 +2227,26 @@
             if (!current(id)) return;
             radarStats.radarPolls++;
             if (success) {
-                run.interval = BASE;
+                interval = BASE;
                 radarStats.radarLastPollAt = at;
                 store.set('sdPlus_radar_lastPoll', at);
             } else {
                 radarStats.radarErrors++;
                 const floor = response?.status === 429 ? 300_000 : 0;
-                run.interval = Math.min(MAX_DELAY, Math.max(floor, 2 * run.interval));
+                interval = Math.min(MAX_DELAY, Math.max(floor, 2 * interval));
             }
             const finishedAt = now();
-            const next = Math.max(allowedAt(finishedAt), finishedAt + (success ? jitter() : run.interval));
+            const next = Math.max(allowedAt(finishedAt), finishedAt + (success ? jitter() : interval));
             store.set(NEXT, next);
             waitUntil(id, next);
         }
 
         function cycle(id) {
-            if (locks) return poll(id);
+            if (lockManager) return poll(id);
 
             // Best effort without Web Locks: concurrent claims and cooldown writes can
-            // interleave, so duplicate polls are possible. Never delete another tab's lease.
+            // interleave, so duplicate polls are possible. Never delete a lease. A hidden
+            // tab just stops renewing, so a visible tab may wait up to one TTL to take over.
             const at = now();
             const lease = store.get(LEASE);
             const valid = lease?.expiresAt > at && lease.expiresAt <= at + LEASE_TTL;
@@ -2230,24 +2272,33 @@
         }
 
         function start() {
-            if (run || !shouldStart(context.settings.getSettings())) return;
+            if (run || !shouldStart(switches()) || !isVisible()) return;
             const id = ++generation;
-            run = { id, interval: BASE, timer: null, request: null };
-            if (!locks) return cycle(id);
+            run = { id, timer: null, request: null };
+            if (!lockManager) return cycle(id);
 
+            // Web Locks are scoped to one origin, so one poller is guaranteed per origin.
             run.queue = new AbortController();
             const options = { mode: 'exclusive', signal: run.queue.signal };
-            locks.request('sdPlus-radar-leader', options, async () => {
-                if (!current(id)) return;
-                radarStats.radarLeader = true;
-                const held = new Promise(resolve => { run.release = resolve; });
-                cycle(id);
-                await held;
-            }).catch(error => {
-                if (!current(id)) return;
-                stop();
-                log.warn('Radar lock request failed', error);
-            });
+            try {
+                lockManager.request('sdPlus-radar-leader', options, async () => {
+                    if (!current(id)) return;
+                    radarStats.radarLeader = true;
+                    const held = new Promise(resolve => { run.release = resolve; });
+                    cycle(id);
+                    await held;
+                }).catch(error => useLease(id, error));
+            } catch (error) {
+                useLease(id, error);
+            }
+        }
+
+        function useLease(id, error) {
+            if (!current(id)) return; // our own stop() aborted the request
+            log.warn('Radar lock request failed, using the lease instead', error);
+            lockManager = null;
+            stop();
+            start();
         }
 
         function stop() {
@@ -2262,11 +2313,15 @@
         }
 
         function sync(settings) {
-            if (shouldStart(settings)) start();
+            // Stopping a hidden tab releases the lock, so a visible tab can take over.
+            if (shouldStart(settings) && isVisible()) start();
             else stop();
         }
 
-        return { start, stop, sync, shouldStart };
+        // For a tab being shown or hidden: another tab may have changed the switches meanwhile.
+        const resync = () => sync(switches());
+
+        return { start, stop, sync, resync, shouldStart };
     }
 
     // ============================================
@@ -2357,9 +2412,10 @@
                     radar.sync(context.settings.getSettings());
                 }
             });
+            document.addEventListener('visibilitychange', () => radar.resync());
             window.addEventListener('pagehide', () => radar.stop());
             window.addEventListener('pageshow', event => {
-                if (event.persisted) radar.sync(context.settings.getSettings());
+                if (event.persisted) radar.resync();
             });
 
             // Initialize styles

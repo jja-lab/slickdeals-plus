@@ -149,4 +149,30 @@ function fakeFetch(clock) {
     return { calls, fetchText };
 }
 
-module.exports = { parseXml, fakeClock, fakeLocks, fakeFetch, flush };
+// Just enough page for the real ToastModule. `shown` lists toast texts in display order.
+function fakePage(clock) {
+    const shown = [], listeners = [];
+    class Node {
+        style = {};
+        contains() { return true; }
+        appendChild(child) {
+            child.parentNode = this;
+            if (child.textContent !== undefined) shown.push(child.textContent);
+        }
+        remove() { this.parentNode = null; }
+    }
+    const document = {
+        visibilityState: 'visible', body: new Node(),
+        createElement: () => new Node(), getElementById: () => null,
+        addEventListener(type, fn) { if (type === 'visibilitychange') listeners.push(fn); }
+    };
+    function setVisibility(state) {
+        document.visibilityState = state;
+        for (const fn of [...listeners]) fn();
+    }
+    const globals = { document, requestAnimationFrame: fn => clock.setTimer(fn, 16),
+        setTimeout: clock.setTimer, clearTimeout: clock.clearTimer };
+    return { document, shown, listeners, setVisibility, globals };
+}
+
+module.exports = { parseXml, fakeClock, fakeLocks, fakeFetch, fakePage, flush };
