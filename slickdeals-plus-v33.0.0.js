@@ -283,7 +283,9 @@
     // MODULE: Constants
     // ============================================
     const ConstantsModule = (function () {
+        const RADAR_FEED_PATH = '/newsearch.php?mode=search&searcharea=deals&searchin=first&rss=1&q=';
         const SELECTORS = {
+            radarChannel: 'rss > channel',
             navBar: 'ul.slickdealsHeader__linkSection',
             sideColumn: '#sideColumn, aside.slickdealsSidebar',
             mainContent: '#mainColumn, main.redesignFrontpageDesktop__main',
@@ -339,6 +341,7 @@
             // glitchSensitivity: score cutoff tier ('low'=6, 'medium'=4, 'high'=2)
             // glitchKeywords: tiered watchlist (A=always, B=paired, C=context-only)
             glitchAlerts: false,
+            radarEnabled: false,
             glitchSensitivity: 'medium',
             glitchKeywords: {
                 // Tier A ×3 — always alert on any hit
@@ -349,7 +352,7 @@
                 C: ['clearance', 'ymmv', 'home depot', "lowe's", 'lowes', 'amazon', 'best buy']
             }
         };
-        return { SELECTORS, CLASS_NAMES, DEFAULTS };
+        return { SELECTORS, CLASS_NAMES, DEFAULTS, RADAR_FEED_PATH };
     })();
 
     // ============================================
@@ -901,6 +904,7 @@
                                     </div></div>
                                     <div class="sd-plus-section collapsed"><div class="sd-plus-header">Glitch Alerts <span class="arrow">&#9660;</span></div><div class="sd-plus-content">
                                         <label class="switch-row"><span>Enable Glitch Alerts</span><input type="checkbox" data-setting="glitchAlerts" class="sd-switch-input"><span class="sd-switch-slider"></span></label>
+                                        <label class="switch-row"><span>Background Deal Radar</span><input type="checkbox" data-setting="radarEnabled" class="sd-switch-input"><span class="sd-switch-slider"></span></label>
                                         <div class="control-group"><span>Sensitivity:</span><select data-setting="glitchSensitivity" class="sd-plus-select"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></div>
                                     </div></div>
                                     <div class="sd-plus-footer"><button id="sdPlusClearFiltersButton" class="sd-plus-clear-btn">Clear Filters</button><button id="sdPlusResetButton">Reset All</button></div>
@@ -1594,6 +1598,7 @@
         function status() {
             return {
                 ...counters,
+                ...radarStats,
                 lastError: lastError && { ...lastError },
                 lastAlert: lastAlert && { ...lastAlert },
                 lastEvaluated: lastEvaluated && { ...lastEvaluated }
@@ -2008,6 +2013,263 @@
     })();
 
     // ============================================
+    // MODULE: Background Deal Radar
+    // ============================================
+    const radarStats = {
+        radarPolls: 0, radarErrors: 0, radarHits: 0, radarSkipped: 0,
+        radarLastPollAt: null, radarLeader: false
+    };
+
+    function RadarModule(context, deps = {}) {
+        const BASE = 75_000, MAX_DELAY = 900_000, LEASE_TTL = 225_000;
+        const NEXT = 'sdPlus_radar_nextAllowedAt', LEASE = 'sdPlus_radar_lease';
+        const {
+            fetchText = readFeed, now = Date.now, random = Math.random,
+            setTimer = setTimeout, clearTimer = clearTimeout,
+            parseXml = text => new DOMParser().parseFromString(text, 'application/xml'),
+            locks = globalThis.navigator?.locks, notify = showHit,
+            tabId = Math.random().toString(36).slice(2),
+            store = {
+                get(key) {
+                    let raw;
+                    try { raw = GM_getValue(key); } catch { /* try local backup */ }
+                    try { return JSON.parse(raw ?? localStorage.getItem(key)); } catch { return null; }
+                },
+                set(key, value) {
+                    const json = JSON.stringify(value);
+                    try { GM_setValue(key, json); } catch { /* try local backup */ }
+                    try { localStorage.setItem(key, json); } catch { /* blocked */ }
+                }
+            }
+        } = deps;
+
+        async function readFeed(url, { signal }) {
+            const response = await fetch(url, { credentials: 'same-origin', redirect: 'error', signal });
+            return {
+                status: response.status,
+                contentType: response.headers.get('content-type'),
+                text: response.ok ? await response.text() : ''
+            };
+        }
+
+        function showHit({ title, price, verdict }) {
+            const amount = Number.isNaN(price) ? 'price?' : '$' + price.toFixed(2);
+            ToastModule.show('Radar: ' + title.slice(0, 60) + ' — ' + amount,
+                verdict.manualReview ? 'warning' : 'success', 10_000);
+        }
+
+        // Both offers and references must consume a whole, well-formed amount.
+        const amount = /\$(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{2})?(?!\d|[.,]\d)/;
+        const reference = new RegExp('\\b(?:reg\\.?|was|list|msrp)\\s*(' + amount.source + ')', 'i');
+        const priceOf = token => token ? Number(token.slice(1).replace(/,/g, '')) : NaN;
+
+        function prices(title, description) {
+            let originalPrice = NaN;
+            const offers = title.replace(new RegExp(reference, 'gi'), (_, token) => {
+                if (Number.isNaN(originalPrice)) originalPrice = priceOf(token);
+                return ' ';
+            });
+            if (Number.isNaN(originalPrice)) originalPrice = priceOf(reference.exec(description)?.[1]);
+            const discount = /(\d+(?:\.\d+)?)%\s+off\b/i;
+            return {
+                currentPrice: priceOf(offers.match(amount)?.[0]),
+                originalPrice,
+                percent: Number((title.match(discount) || description.match(discount))?.[1])
+            };
+        }
+
+        function evaluateFeed({ contentType, text }, at, id) {
+            if (!/^(?:text\/xml|application\/xml|[\w.-]+\/[\w.+-]+\+xml)$/i.test(contentType?.split(';')[0].trim())) {
+                throw new Error('Expected XML');
+            }
+            const doc = parseXml(text);
+            const channel = doc.querySelector(ConstantsModule.SELECTORS.radarChannel);
+            if (!channel || doc.getElementsByTagName('parsererror').length) throw new Error('Invalid RSS');
+
+            const settings = context.settings.getSettings();
+            if (!shouldStart(settings)) return stop();
+            const watchlist = 'glitchKeywords' in settings
+                ? settings.glitchKeywords : ConstantsModule.DEFAULTS.glitchKeywords;
+            for (const item of channel.getElementsByTagName('item')) {
+                if (!current(id)) return;
+                const field = name => item.getElementsByTagName(name)[0]?.textContent.trim() || '';
+                const threadId = /^thread-(\d+)$/.exec(field('guid'))?.[1];
+                const link = field('link');
+                const published = Date.parse(field('pubDate'));
+                if (!threadId || threadId !== /^https:\/\/slickdeals\.net\/f\/(\d+)-/.exec(link)?.[1]
+                    || !Number.isFinite(published) || published < at - 1_800_000 || published > at + 300_000) {
+                    radarStats.radarSkipped++;
+                    continue;
+                }
+
+                const title = field('title');
+                const titleText = title.toLowerCase();
+                const hits = GlitchAlertModule._matchKeywords(titleText, watchlist);
+                const quote = prices(title, field('description'));
+                // Only Tier A should reach the detector's missing-price manual review.
+                if (!hits?.A.length && !(hits?.B.length && Number.isFinite(quote.currentPrice))) {
+                    radarStats.radarSkipped++;
+                    continue;
+                }
+                const el = { titleText, ...quote, votes: 0, isPromoted: false, hasData: true };
+                const verdict = GlitchAlertModule.evaluateDealAnomaly(el, undefined, settings);
+                // Shared with cards. Separate check/write means occasional cross-tab duplicates
+                // are possible even under Web Locks. The page's toastedIds survives FIFO eviction.
+                if (!verdict.alert || GlitchAlertModule.hasAlerted(threadId)) continue;
+                GlitchAlertModule.markAlerted(threadId);
+                radarStats.radarHits++;
+                notify({ threadId, title, link, price: quote.currentPrice, verdict });
+            }
+        }
+
+        let generation = 0;
+        let run = null;
+        const current = id => run?.id === id;
+        const jitter = () => Math.round(BASE + (random() - 0.5) * 30_000);
+        const shouldStart = settings => settings?.glitchAlerts === true && settings.radarEnabled === true;
+
+        function allowedAt(at) {
+            const value = store.get(NEXT);
+            return Number.isFinite(value) && value <= at + MAX_DELAY ? value : 0;
+        }
+
+        // One timer per run, used in turn for election, cooldown and request deadline.
+        function schedule(id, delay, callback) {
+            run.timer = setTimer(() => {
+                if (!current(id)) return;
+                run.timer = null;
+                callback(id);
+            }, delay);
+        }
+
+        function waitUntil(id, until) {
+            const delay = Math.max(0, until - now());
+            // Renew the lease even when the shared back-off outlasts its TTL.
+            schedule(id, locks ? delay : Math.min(delay, 2 * BASE), cycle);
+        }
+
+        async function poll(id) {
+            if (!shouldStart(context.settings.getSettings())) return stop();
+            const startedAt = now();
+            const until = allowedAt(startedAt);
+            if (until > startedAt) return waitUntil(id, until);
+
+            const controller = new AbortController();
+            run.request = controller;
+            const { signal } = controller;
+            const aborted = new Promise((_, reject) => {
+                signal.addEventListener('abort', () => reject(new Error('Radar aborted')), { once: true });
+            });
+            schedule(id, 20_000, () => controller.abort());
+            let response;
+            try {
+                // The previous cooldown has elapsed. Publish the next one before
+                // sending, so a handoff during the request cannot poll immediately.
+                store.set(NEXT, startedAt + jitter());
+                response = await Promise.race([fetchText(ConstantsModule.RADAR_FEED_PATH, { signal }), aborted]);
+            } catch { /* network failure or deadline */ }
+            if (!current(id)) return;
+            clearTimer(run.timer);
+            run.timer = null;
+            run.request = null;
+
+            const at = now();
+            let success = false;
+            if (response?.status >= 200 && response.status < 300 && !signal.aborted) {
+                try {
+                    evaluateFeed(response, at, id);
+                    success = true;
+                } catch (error) {
+                    log.debug('Radar poll failed', error);
+                }
+            }
+            if (!current(id)) return;
+            radarStats.radarPolls++;
+            if (success) {
+                run.interval = BASE;
+                radarStats.radarLastPollAt = at;
+                store.set('sdPlus_radar_lastPoll', at);
+            } else {
+                radarStats.radarErrors++;
+                const floor = response?.status === 429 ? 300_000 : 0;
+                run.interval = Math.min(MAX_DELAY, Math.max(floor, 2 * run.interval));
+            }
+            const finishedAt = now();
+            const next = Math.max(allowedAt(finishedAt), finishedAt + (success ? jitter() : run.interval));
+            store.set(NEXT, next);
+            waitUntil(id, next);
+        }
+
+        function cycle(id) {
+            if (locks) return poll(id);
+
+            // Best effort without Web Locks: concurrent claims and cooldown writes can
+            // interleave, so duplicate polls are possible. Never delete another tab's lease.
+            const at = now();
+            const lease = store.get(LEASE);
+            const valid = lease?.expiresAt > at && lease.expiresAt <= at + LEASE_TTL;
+            if (valid && lease.tabId !== tabId) {
+                run.confirmed = false;
+                radarStats.radarLeader = false;
+                schedule(id, lease.expiresAt - at, cycle);
+                return;
+            }
+            store.set(LEASE, { tabId, expiresAt: at + LEASE_TTL });
+            if (valid && run.confirmed) return poll(id);
+            run.confirmed = false;
+            radarStats.radarLeader = false;
+            schedule(id, 50 + Math.floor(random() * 200), () => {
+                const claim = store.get(LEASE);
+                // Storage may be blocked. Avoid a tight claim loop in that case.
+                if (!claim) return schedule(id, BASE, cycle);
+                if (claim.tabId !== tabId || claim.expiresAt <= now()) return cycle(id);
+                run.confirmed = true;
+                radarStats.radarLeader = true;
+                poll(id);
+            });
+        }
+
+        function start() {
+            if (run || !shouldStart(context.settings.getSettings())) return;
+            const id = ++generation;
+            run = { id, interval: BASE, timer: null, request: null };
+            if (!locks) return cycle(id);
+
+            run.queue = new AbortController();
+            const options = { mode: 'exclusive', signal: run.queue.signal };
+            locks.request('sdPlus-radar-leader', options, async () => {
+                if (!current(id)) return;
+                radarStats.radarLeader = true;
+                const held = new Promise(resolve => { run.release = resolve; });
+                cycle(id);
+                await held;
+            }).catch(error => {
+                if (!current(id)) return;
+                stop();
+                log.warn('Radar lock request failed', error);
+            });
+        }
+
+        function stop() {
+            if (!run) return;
+            const old = run;
+            run = null;
+            radarStats.radarLeader = false;
+            clearTimer(old.timer);
+            old.request?.abort();
+            old.queue?.abort();
+            old.release?.();
+        }
+
+        function sync(settings) {
+            if (shouldStart(settings)) start();
+            else stop();
+        }
+
+        return { start, stop, sync, shouldStart };
+    }
+
+    // ============================================
     // MODULE: Sorting
     // ============================================
     function SortingModule(context) {
@@ -2086,6 +2348,19 @@
             // Initialize settings
             context.settings = SettingsModule();
             context.settings.loadSettings();
+
+            // Listen before the first await so menu changes during initialization count too.
+            const radar = RadarModule(context);
+            radar.sync(context.settings.getSettings());
+            context.eventBus.on('settingsChanged', ({ key }) => {
+                if (key === 'glitchAlerts' || key === 'radarEnabled' || key === 'all') {
+                    radar.sync(context.settings.getSettings());
+                }
+            });
+            window.addEventListener('pagehide', () => radar.stop());
+            window.addEventListener('pageshow', event => {
+                if (event.persisted) radar.sync(context.settings.getSettings());
+            });
 
             // Initialize styles
             const styles = StylesModule(context);

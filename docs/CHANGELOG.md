@@ -16,6 +16,7 @@ Format: `[Version] - Date`
 Development builds retain the 33.0.0 version label until release preparation; these changes are not yet published through automatic updates.
 
 ### Added
+- Background Deal Radar checks the newest Slickdeals posts for watchlist matches and shows in-page alerts even for deals outside the open page. It defaults to off. Enable both Glitch Alerts and Background Deal Radar to use it.
 - `window.sdPlus.glitch.status()` reports per-page Glitch Alert counts, the latest alert and the latest error. `lastEvaluated` shows which settings were in effect at the last evaluation and stays unchanged while alerts are off. Errors now appear as console warnings even with debug mode off.
 
 ### Fixed
