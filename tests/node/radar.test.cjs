@@ -5,7 +5,7 @@ const { test } = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
 const { loadModules, readSource } = require('../lib/load-modules.cjs');
-const { parseXml, fakeClock, fakeLocks, fakeFetch, flush } = require('./radar-helpers.cjs');
+const { parseXml, fakeClock, fakeLocks, fakeFetch, fakePage, flush } = require('./radar-helpers.cjs');
 
 const sample = fs.readFileSync(path.join(__dirname, '../fixtures/rss/rss-sample.xml'), 'utf8');
 const startTime = Date.parse('2026-12-18T04:44:00Z');
@@ -35,7 +35,8 @@ function world({ store = new Map(), locks = fakeLocks(), time = startTime } = {}
             evaluations.push({ el, api, current });
             return evaluate(el, api, current);
         };
-        modules.ToastModule.show = (...args) => toasts.push(args);
+        // A page stub means the test wants the real toasts.
+        if (!globals.document) modules.ToastModule.show = (...args) => toasts.push(args);
         const context = { settings: { getSettings: () => settings } };
         const radar = modules.RadarModule(context, {
             locks, store, fetchText, parseXml, random: () => 0.5, tabId: 'tab-' + ++serial,
@@ -46,7 +47,7 @@ function world({ store = new Map(), locks = fakeLocks(), time = startTime } = {}
             settings = next;
             radar.sync(next);
         }
-        return { radar, sync, hits, evaluations, toasts, glitch, status: glitch.status, modules };
+        return { radar, sync, hits, evaluations, toasts, glitch, status: glitch.status, modules, context };
     }
     async function reply(...args) {
         calls.at(-1).reply(...args);
@@ -104,7 +105,7 @@ test('invalid identity and dates are skipped, with inclusive time boundaries', a
         item('009', undefined, '', startTime + 300_000)
     ));
     assert.deepEqual(w.hits.map(hit => hit.threadId), ['8', '009']);
-    assert.equal(w.status().radarSkipped, 7);
+    assert.equal(w.status().radarSkipped, 4);
     assert.equal(w.status().radarErrors, 0);
 });
 
@@ -140,8 +141,8 @@ test('existing watchlist and scoring enforce Tier B pairing, Tier A review and T
     assert.equal(w.hits[0].verdict.tier, 'B');
     assert.equal(w.hits[1].verdict.manualReview, true);
     assert.ok(Number.isNaN(w.hits[1].price));
-    assert.deepEqual(w.evaluations.map(({ el }) => el.percent), [40, 35, NaN, 35, NaN, NaN]);
-    assert.equal(w.status().radarSkipped, 3);
+    assert.deepEqual(w.evaluations.map(({ el }) => el.percent), [40, 35, NaN, 35, NaN, 94]);
+    assert.equal(w.status().radarSkipped, 0);
 });
 
 test('a malformed present list stays empty, then an import changes the next evaluation', async () => {
@@ -602,6 +603,367 @@ test('browser defaults use the same-origin feed, XML parser, Web Locks and both 
     assert.equal(requests.length, 2);
 });
 
+test('a hidden tab never fetches, hands the lock to a visible waiter and resumes when shown', async () => {
+    const w = world();
+    let aVisible = false;
+    const a = w.tab(enabled, { isVisible: () => aVisible }), b = w.tab();
+    a.radar.start();
+    assert.equal(w.locks.queue.length, 0);
+    a.sync(enabled);
+    await w.tick(900_000);
+    assert.equal(a.radar.shouldStart(enabled), true);
+    assert.equal(w.calls.length, 0);
+    assert.equal(w.locks.holder, null);
+
+    aVisible = true;
+    a.sync(enabled);
+    b.sync(enabled);
+    await flush();
+    assert.equal(a.status().radarLeader, true);
+    await w.reply();
+    const until = w.store.get(NEXT);
+    aVisible = false;
+    a.sync(enabled);
+    await w.tick(until - w.now() - 1);
+    assert.equal(a.status().radarLeader, false);
+    assert.equal(b.status().radarLeader, true);
+    assert.equal(w.calls.length, 1);
+    await w.tick(1);
+    assert.equal(w.calls.length, 2);
+    await w.reply();
+    assert.equal(b.status().radarPolls, 1);
+
+    b.radar.stop();
+    aVisible = true;
+    a.sync(enabled);
+    await w.tick(75_000);
+    assert.equal(w.calls.length, 3);
+    await w.reply();
+    assert.equal(a.status().radarPolls, 2);
+
+    // Without a visibilitychange event, the poll itself still notices.
+    aVisible = false;
+    await w.tick(75_000);
+    assert.equal(w.calls.length, 3);
+    assert.equal(w.timers.size, 0);
+    assert.equal(w.locks.holder, null);
+});
+
+test('back-off keeps growing when the tab is hidden and shown between failures', async () => {
+    let visible = true;
+    const w = await running(enabled, { isVisible: () => visible });
+    for (const delay of [150, 300, 600, 900]) {
+        await w.reply('', 500);
+        assert.equal(w.store.get(NEXT), w.now() + delay * 1000);
+        for (visible of [false, true]) w.sync(enabled);
+        const count = w.calls.length;
+        await w.tick(delay * 1000 - 1);
+        assert.equal(w.calls.length, count);
+        await w.tick(1);
+        assert.equal(w.calls.length, count + 1);
+    }
+    await w.reply();
+    assert.equal(w.store.get(NEXT), w.now() + 75_000);
+});
+
+test('a burst marks only the toasts that fit and shows the rest on later polls, once each', async () => {
+    const w = world();
+    const page = fakePage(w);
+    const t = w.tab(enabled, { notify: undefined }, page.globals);
+    t.sync(enabled);
+    await flush();
+    const ids = Array.from({ length: 14 }, (_, i) => String(i + 1));
+    const xml = feed(...ids.map(id => item(id, 'Glitch $' + id)));
+    // One on screen plus five queued fit per poll.
+    for (const marked of [6, 12, 14, 14]) {
+        await w.reply(xml);
+        assert.deepEqual(ids.filter(id => t.glitch.hasAlerted(id)), ids.slice(0, marked));
+        assert.equal(t.status().radarHits, marked);
+        await w.tick(75_000);
+    }
+    assert.deepEqual(page.shown, ids.map(id => 'Radar: Glitch $' + id + ' — $' + id + '.00'));
+    assert.equal(t.status().radarErrors, 0);
+});
+
+test('queued toasts wait while the tab is hidden, with one listener, then show in order', async () => {
+    const w = world();
+    const page = fakePage(w);
+    const { show } = w.tab(enabled, {}, page.globals).modules.ToastModule;
+    assert.equal(show('one'), true);
+    show('two');
+    page.setVisibility('hidden');
+    await w.tick(60_000);
+    assert.deepEqual(page.shown, ['one']);
+    assert.equal(w.timers.size, 0);
+    for (const text of ['three', 'four', 'five', 'six']) assert.equal(show(text), true);
+    assert.equal(show('dropped'), false);
+    await w.tick(60_000);
+    assert.deepEqual(page.shown, ['one']);
+    page.setVisibility('visible');
+    assert.deepEqual(page.shown, ['one', 'two']);
+    await w.tick(3_300);
+    page.setVisibility('hidden');
+    await w.tick(60_000);
+    assert.deepEqual(page.shown, ['one', 'two', 'three']);
+    page.setVisibility('visible');
+    await w.tick(60_000);
+    assert.deepEqual(page.shown, ['one', 'two', 'three', 'four', 'five', 'six']);
+    assert.equal(page.listeners.length, 1);
+
+    delete page.document.visibilityState;
+    show('no visibilityState');
+    assert.equal(page.shown.at(-1), 'no visibilityState');
+});
+
+test('a throwing or refusing notify leaves only that hit unmarked, and the next poll retries it', async () => {
+    const attempts = [];
+    const failures = [() => { throw new Error('toast broke'); }, () => false];
+    const w = await running(enabled, { notify({ threadId }) {
+        attempts.push(threadId);
+        if (threadId === '1' && failures.length) return failures.shift()();
+    } });
+    const xml = feed(item(1), item(2), item(3));
+    for (const marked of [false, false, true, true]) {
+        await w.reply(xml);
+        assert.equal(w.glitch.hasAlerted('1'), marked);
+        assert.ok(w.glitch.hasAlerted('2') && w.glitch.hasAlerted('3'));
+        assert.equal(w.status().radarHits, marked ? 3 : 2);
+        assert.equal(w.store.get(NEXT), w.now() + 75_000);
+        await w.tick(75_000);
+    }
+    assert.deepEqual(attempts, ['1', '2', '3', '1', '1']);
+    assert.equal(w.status().radarErrors, 0);
+    assert.equal(w.modules.logs.filter(([level]) => level === 'warn').length, 1);
+});
+
+test('a switch turned off in storage stops this tab, while unreadable storage does not', async () => {
+    const MASTER = 'sdPlus_settings_master';
+    for (const key of ['glitchAlerts', 'radarEnabled']) {
+        const w = world();
+        w.store.set(MASTER, JSON.stringify(enabled));
+        const t = w.tab();
+        t.context.settings = t.modules.SettingsModule();
+        t.context.settings.loadSettings();
+        t.radar.start();
+        await flush();
+        for (const unreadable of ['{broken', '[]', undefined]) {
+            w.store.set(MASTER, unreadable);
+            const count = w.calls.length;
+            await w.reply();
+            await w.tick(75_000);
+            assert.equal(w.calls.length, count + 1);
+        }
+        await w.reply();
+        w.store.set(MASTER, JSON.stringify({ ...enabled, [key]: false }));
+        await w.tick(75_000);
+        assert.equal(w.calls.length, 4);
+        assert.equal(w.timers.size, 0);
+        assert.equal(w.locks.holder, null);
+        assert.equal(t.context.settings.getSettings()[key], true);
+    }
+});
+
+test('a tab with stale settings follows the saved switches when shown, but a local off stops at once', async () => {
+    const MASTER = 'sdPlus_settings_master';
+    for (const locks of [fakeLocks(), null]) {
+        const w = world({ locks });
+        const save = settings => w.store.set(MASTER, JSON.stringify(settings));
+        let visible = true;
+        save({ ...enabled, radarEnabled: false });
+        const t = w.tab(enabled, { isVisible: () => visible });
+        t.context.settings = t.modules.SettingsModule();
+        t.context.settings.loadSettings();
+        const show = value => { visible = value; t.radar.resync(); };
+        show(true);
+        await w.tick(1_000);
+        assert.equal(w.calls.length, 0);
+
+        show(false);
+        save(enabled); // switched on in another tab
+        show(true);
+        await w.tick(1_000);
+        assert.equal(w.calls.length, 1);
+        await w.reply(feed(item(1)));
+        assert.equal(t.hits.length, 1);
+        assert.equal(t.context.settings.getSettings().radarEnabled, false);
+
+        show(false);
+        await flush();
+        assert.equal(w.timers.size, 0);
+        show(true);
+        await w.tick(75_000);
+        assert.equal(w.calls.length, 2);
+
+        // Switched off here: stop now, even if saving that failed.
+        t.radar.sync({ ...enabled, radarEnabled: false });
+        await flush();
+        assert.ok(w.calls[1].signal.aborted);
+        assert.equal(w.timers.size, 0);
+
+        // Switched on here but not saved: the saved "off" still wins.
+        save({ ...enabled, radarEnabled: false });
+        t.radar.sync(Object.assign(t.context.settings.getSettings(), enabled));
+        await w.tick(900_000);
+        assert.equal(w.calls.length, 2);
+        assert.equal(w.timers.size, 0);
+    }
+});
+
+test('readStored validates what is in storage and changes nothing', () => {
+    const MASTER = 'sdPlus_settings_master';
+    const store = new Map([[MASTER, JSON.stringify(enabled)]]);
+    let writes = 0, local = null;
+    const { SettingsModule } = loadModules({ store, globals: {
+        GM_setValue: () => writes++,
+        localStorage: { getItem: key => key === MASTER ? local : null, setItem: () => writes++ }
+    } });
+    const settings = SettingsModule();
+    settings.loadSettings();
+    const live = settings.getSettings();
+    live.minPrice = '5'; // unsaved edit
+    const before = JSON.stringify(live);
+    const read = (...keys) => { const value = settings.readStored(keys); return value && { ...value }; };
+
+    store.set(MASTER, JSON.stringify({ glitchAlerts: 'yes', radarEnabled: true, sortBy: 'rating' }));
+    assert.deepEqual(read('glitchAlerts', 'radarEnabled'), { glitchAlerts: false, radarEnabled: true });
+    for (const bad of ['{broken', '[]', '7']) {
+        store.set(MASTER, bad);
+        assert.equal(read('radarEnabled'), null);
+    }
+    store.delete(MASTER);
+    assert.equal(read('radarEnabled'), null);
+    local = JSON.stringify({ ...enabled, sortBy: 'rating' });
+    assert.deepEqual(read('radarEnabled', 'sortBy'), { radarEnabled: true, sortBy: 'rating' });
+
+    assert.equal(settings.getSettings(), live);
+    assert.equal(JSON.stringify(live), before);
+    assert.equal(writes, 0);
+    // An altered snapshot would make the stale sortBy look like a local edit here.
+    settings.refreshSettings();
+    assert.equal(live.sortBy, 'rating');
+    assert.equal(live.minPrice, '5');
+});
+
+test('radarSkipped counts identity problems and nothing else', async () => {
+    const w = await running();
+    await w.reply(feed(
+        item(1, undefined, '', NaN), item(2, undefined, '', startTime - 1_801_000),
+        item(3, undefined, '', startTime + 301_000), item(4, 'No keyword $5'),
+        item(5, 'DeWalt with no price'), item(6, 'Clearance $5')
+    ));
+    assert.equal(w.status().radarSkipped, 0);
+    await w.tick(75_000);
+    await w.reply(feed(
+        item(1).replace('thread-1', 'thread-2'), item(2).replace(/<guid>.*<\/guid>/, ''),
+        item(3).replace('thread-3', 'post-3'), item(4).replace(/<link>.*<\/link>/, ''),
+        item(5, undefined, '', NaN).replace('/f/5-', '/f/x-')
+    ));
+    assert.equal(w.status().radarSkipped, 5);
+    assert.equal(w.hits.length, 0);
+});
+
+test('a failed lock request falls back to the lease for the rest of the page', async () => {
+    for (const request of [() => Promise.reject(new Error('denied')), () => { throw new Error('denied'); }]) {
+        let requests = 0;
+        const w = world({ locks: { request() { requests++; return request(); } } });
+        const t = w.tab();
+        t.radar.start();
+        await w.tick(150);
+        assert.equal(w.store.get(LEASE).tabId, 'tab-1');
+        assert.equal(t.status().radarLeader, true);
+        assert.equal(w.calls.length, 1);
+        await w.reply();
+        await w.tick(75_000);
+        assert.equal(w.calls.length, 2);
+        assert.equal(w.store.get(LEASE).expiresAt, w.now() + 225_000);
+        t.radar.stop();
+        t.radar.start();
+        await w.tick(75_000);
+        assert.equal(w.calls.length, 3);
+        assert.equal(requests, 1);
+        assert.equal(t.modules.logs.filter(([level]) => level === 'warn').length, 1);
+    }
+    const w = await running();
+    const waiter = w.tab();
+    waiter.radar.start();
+    waiter.radar.stop();
+    waiter.radar.start();
+    await flush();
+    assert.equal(w.store.has(LEASE), false);
+    assert.equal(w.locks.queue.length, 1);
+    assert.equal(waiter.modules.logs.filter(([level]) => level === 'warn').length, 0);
+});
+
+test('reference prices accept "price" and a colon, and derive a discount when none is stated', async () => {
+    const derived = (current, original) => Math.round((1 - current / original) * 100);
+    const cases = [
+        ['$50 MSRP: $200', '', 50, 200, 75], ['$50 Reg. Price $200', '', 50, 200, 75],
+        ['List Price: $89 now $40', '', 40, 89, derived(40, 89)], ['was: $50 now $20', '', 20, 50, 60],
+        ['$20', 'List Price: $80', 20, 80, 75], ['MSRP: $49.9 now $12', '', 12, NaN, NaN],
+        ['was $200, now $49', '', 49, 200, 76], ['was $200, now $49, 10% off', '80% off', 49, 200, 10],
+        ['was $200, now $49', '15% off', 49, 200, 15], ['$60 was $50', '', 60, 50, NaN],
+        ['was $50 now $50', '', 50, 50, NaN], ['price $30', '', 30, NaN, NaN], ['MSRP: $90', '', NaN, 90, NaN]
+    ];
+    assert.equal(derived(49, 200), 76);
+    const w = await running();
+    await w.reply(feed(...cases.map(([title, description], i) => item(i, 'Glitch ' + title, description))));
+    assert.deepEqual(w.evaluations.map(({ el }) => [el.currentPrice, el.originalPrice, el.percent]),
+        cases.map(row => row.slice(2)));
+
+    const b = await running();
+    await b.reply(feed(item(1, 'DeWalt was $200, now $49'), item(2, 'DeWalt was $200, now $49, 10% off')));
+    assert.deepEqual(b.hits.map(hit => [hit.threadId, hit.verdict.tier]), [['1', 'B']]);
+});
+
+test('repeated 429s double from 300 seconds to the 900 second cap', async () => {
+    const w = await running();
+    for (const delay of [300, 600, 900, 900]) {
+        await w.reply('', 429);
+        assert.equal(w.store.get(NEXT), w.now() + delay * 1000);
+        await w.tick(delay * 1000);
+    }
+    assert.equal(w.calls.length, 5);
+});
+
+test('a stored cooldown exactly 900 seconds ahead is honored', async () => {
+    const w = world();
+    w.store.set(NEXT, startTime + 900_000);
+    w.tab().radar.start();
+    await w.tick(899_999);
+    assert.equal(w.calls.length, 0);
+    await w.tick(1);
+    assert.equal(w.calls.length, 1);
+});
+
+test('fallback tabs that both fetch in one cycle still notify at most once each', async () => {
+    const w = world({ locks: null });
+    // Each tab sees its own writes at once and the other tab's 500 ms later.
+    const views = [new Map(), new Map()];
+    const [a, b] = views.map((own, i) => w.tab(enabled, { store: {
+        get: key => own.get(key),
+        set(key, value) {
+            own.set(key, value);
+            w.setTimer(() => views[1 - i].set(key, value), 500);
+        }
+    } }));
+    a.radar.start();
+    b.radar.start();
+    const counts = [];
+    for (let i = 0; i < 8; i++) {
+        const seen = w.calls.length;
+        await w.tick(i ? 75_000 : 150);
+        const cycle = w.calls.slice(seen);
+        counts.push(cycle.length);
+        for (const call of cycle) call.reply(feed(item(1)));
+        await flush();
+    }
+    assert.equal(counts[0], 2);
+    assert.ok(counts.every(count => count <= 2), String(counts));
+    assert.ok(a.status().radarPolls > 1 && b.status().radarPolls > 1);
+    assert.ok(a.hits.length <= 1 && b.hits.length <= 1);
+    assert.ok(a.hits.length + b.hits.length >= 1);
+});
+
 test('menu, startup, settings changes and page lifecycle are wired to radar', () => {
     const { beforeInit, fromInit } = readSource();
     assert.match(beforeInit, /data-setting="glitchAlerts".*\n.*Background Deal Radar.*data-setting="radarEnabled".*sd-switch-input/);
@@ -609,6 +971,7 @@ test('menu, startup, settings changes and page lifecycle are wired to radar', ()
     const handler = fromInit.match(/context\.eventBus\.on\('settingsChanged', \(\{ key \}\) => \{([\s\S]*?)\n\s*\}\);/);
     assert.ok(handler);
     assert.match(handler[1], /if \(key === 'glitchAlerts' \|\| key === 'radarEnabled' \|\| key === 'all'\) \{\s*radar\.sync\(context\.settings\.getSettings\(\)\);/);
+    assert.match(fromInit, /document\.addEventListener\('visibilitychange', \(\) => radar\.resync\(\)\);/);
     assert.match(fromInit, /addEventListener\('pagehide', \(\) => radar\.stop\(\)\)/);
-    assert.match(fromInit, /addEventListener\('pageshow', event => \{\s*if \(event\.persisted\) radar\.sync\(context\.settings\.getSettings\(\)\);\s*\}\)/);
+    assert.match(fromInit, /addEventListener\('pageshow', event => \{\s*if \(event\.persisted\) radar\.resync\(\);\s*\}\)/);
 });
